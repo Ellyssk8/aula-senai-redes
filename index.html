@@ -967,492 +967,54 @@
     const appId = typeof __app_id !== 'undefined' ? __app_id : 'senai-cabeamento-lab';
     const STORAGE_KEY = 'senai_redes_hybrid_session_v1';
 
+    // Persistência resiliente (localStorage sobrevive ao descarte de aba em segundo plano no Android/iOS)
+    function readPersistedSession() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY) || sessionStorage.getItem(STORAGE_KEY) || 'null');
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function writePersistedSession(payload) {
+      try {
+        const serialized = JSON.stringify({ ...payload, savedAt: Date.now() });
+        localStorage.setItem(STORAGE_KEY, serialized);
+        sessionStorage.setItem(STORAGE_KEY, serialized);
+      } catch (_) {}
+    }
+
+    function clearPersistedSession() {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+        sessionStorage.removeItem(STORAGE_KEY);
+      } catch (_) {}
+    }
+
     let db = null;
     let auth = null;
-    let currentUser = null;
-    let firebaseReady = false;
-
-    // Instâncias da Rede Híbrida
-    let peerInstance = null;
-    let hostConnections = new Map(); // clientId -> DataConnection
-    let clientPeerConn = null;
-    let mqttClient = null;
-    let heartbeatTimer = null;
-    let reconnectAttempts = 0;
-    let wakeLockSentinel = null;
-    let qrZoomed = false;
-
-    const ICE_SERVERS_CONFIG = {
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun.cloudflare.com:3478' },
-        { urls: 'stun:global.stun.twilio.com:3478' },
-        // Servidores TURN gratuitos para atravessar NAT simétrico e Wi-Fi escolar
-        {
-          urls: 'turn:openrelay.metered.ca:80',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
-        },
-        {
-          urls: 'turn:openrelay.metered.ca:443',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
-        },
-        {
-          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
-        }
-      ],
-      iceCandidatePoolSize: 10
-    };
-
-    const MQTT_BROKERS = [
-      'wss://broker.hivemq.com:8884/mqtt',
-      'wss://broker.emqx.io:8084/mqtt'
-    ];
-
-    const state = {
-      role: null,
-      offlineMode: false,
-      demoClientMode: false,
-      transportMode: 'INICIALIZANDO',
-      pin: '',
-      studentId: '',
-      studentName: '',
-      studentScore: 0,
-      studentAnswers: {},
-      currentQuestion: 0,
-      revealed: false,
-      finished: false,
-      participants: {},
-      localSelectedOption: null
-    };
-
-    let unsubscribeSession = null;
-
-    // ---------------------------------------------------------
-    // 2.1 SCREEN WAKE LOCK API (IMPEDE TELA DO CELULAR APAGAR)
-    // ---------------------------------------------------------
-    async function requestScreenWakeLock() {
-      try {
-        if ('wakeLock' in navigator && !wakeLockSentinel) {
-          wakeLockSentinel = await navigator.wakeLock.request('screen');
-          const pill = document.getElementById('wakeLockPill');
-          if (pill) {
-            pill.classList.remove('hidden');
-            pill.classList.add('flex');
-          }
-          wakeLockSentinel.addEventListener('release', () => {
-            wakeLockSentinel = null;
-            if (pill) {
-              pill.classList.add('hidden');
-              pill.classList.remove('flex');
-            }
-          });
-        }
-      } catch (err) {
-        console.warn('Wake Lock não suportado ou bloqueado:', err);
-      }
-    }
-
-    function releaseScreenWakeLock() {
-      if (wakeLockSentinel) {
-        wakeLockSentinel.release().catch(() => {});
-        wakeLockSentinel = null;
-      }
-      const pill = document.getElementById('wakeLockPill');
-      if (pill) {
-        pill.classList.add('hidden');
-        pill.classList.remove('flex');
-      }
-    }
-
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && state.role && !state.offlineMode) {
+// ... existing code ... -->
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted && state.role && !state.offlineMode) {
         requestScreenWakeLock();
         if (state.role === 'instructor') {
-          broadcastHostState();
+          ensureHostTransportAlive();
         } else if (state.role === 'student' && !state.demoClientMode) {
           ensureClientTransportAlive();
         }
       }
     });
 
+    window.addEventListener('online', () => {
+      if (state.role && !state.offlineMode) {
+        if (state.role === 'instructor') ensureHostTransportAlive();
+        else if (state.role === 'student' && !state.demoClientMode) ensureClientTransportAlive();
+      }
+    });
+
     // ---------------------------------------------------------
     // 2.2 PERSISTÊNCIA DE SESSÃO (SOBREVIVE A RELOAD ACIDENTAL)
-    // ---------------------------------------------------------
-    function persistSessionState() {
-      try {
-        if (!state.role || !state.pin) return;
-        const payload = {
-          role: state.role,
-          offlineMode: state.offlineMode,
-          pin: state.pin,
-          studentId: state.studentId,
-          studentName: state.studentName,
-          studentScore: state.studentScore,
-          studentAnswers: state.studentAnswers,
-          currentQuestion: state.currentQuestion,
-          revealed: state.revealed,
-          finished: state.finished,
-          participants: state.participants,
-          savedAt: Date.now()
-        };
-        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-        localStorage.setItem(`${STORAGE_KEY}_${state.pin}`, JSON.stringify(payload));
-      } catch (_) {}
-    }
-
-    function clearPersistedSession() {
-      try {
-        sessionStorage.removeItem(STORAGE_KEY);
-      } catch (_) {}
-    }
-
-    // ---------------------------------------------------------
-    // 2.3 CONEXÃO MQTT SOBRE WEBSOCKET SEGURO (WSS ANTI-FIREWALL)
-    // ---------------------------------------------------------
-    function connectMqttLayer(pin, onMessageCallback, brokerIndex = 0) {
-      return new Promise((resolve) => {
-        if (!window.mqtt || brokerIndex >= MQTT_BROKERS.length) {
-          resolve(false);
-          return;
-        }
-        try {
-          if (mqttClient) {
-            try { mqttClient.end(true); } catch (_) {}
-            mqttClient = null;
-          }
-          const brokerUrl = MQTT_BROKERS[brokerIndex];
-          const clientId = `senai_${pin}_${state.role}_${Math.random().toString(36).substring(2, 8)}`;
-          const client = window.mqtt.connect(brokerUrl, {
-            clientId,
-            clean: true,
-            connectTimeout: 4500,
-            reconnectPeriod: 2500,
-            keepalive: 20
-          });
-
-          let settled = false;
-          const timeoutId = setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              try { client.end(true); } catch (_) {}
-              resolve(connectMqttLayer(pin, onMessageCallback, brokerIndex + 1));
-            }
-          }, 4800);
-
-          client.on('connect', () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timeoutId);
-            mqttClient = client;
-            const topicWildcard = `senai/redes/braganca/${pin}/#`;
-            client.subscribe(topicWildcard, { qos: 1 }, () => {
-              resolve(true);
-            });
-          });
-
-          client.on('message', (topic, messageBuffer) => {
-            try {
-              const payload = JSON.parse(messageBuffer.toString());
-              onMessageCallback(topic, payload);
-            } catch (_) {}
-          });
-
-          client.on('error', () => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timeoutId);
-              try { client.end(true); } catch (_) {}
-              resolve(connectMqttLayer(pin, onMessageCallback, brokerIndex + 1));
-            }
-          });
-        } catch (_) {
-          resolve(false);
-        }
-      });
-    }
-
-    function publishMqtt(pin, subtopic, dataObj, retain = false) {
-      if (!mqttClient || !mqttClient.connected) return false;
-      try {
-        mqttClient.publish(
-          `senai/redes/braganca/${pin}/${subtopic}`,
-          JSON.stringify(dataObj),
-          { qos: 1, retain }
-        );
-        return true;
-      } catch (_) {
-        return false;
-      }
-    }
-
-    // ---------------------------------------------------------
-    // 2.4 CONEXÃO WEBRTC PEERJS (STUN + TURN MULTI-SERVIDOR)
-    // ---------------------------------------------------------
-    function initHostPeer(pin) {
-      return new Promise((resolve) => {
-        if (!window.Peer) {
-          resolve(false);
-          return;
-        }
-        try {
-          if (peerInstance) {
-            try { peerInstance.destroy(); } catch (_) {}
-            peerInstance = null;
-          }
-          const peerId = `senai-braganca-host-${pin}`;
-          const peer = new window.Peer(peerId, {
-            debug: 0,
-            config: ICE_SERVERS_CONFIG
-          });
-
-          let settled = false;
-          const timer = setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              resolve(false);
-            }
-          }, 5000);
-
-          peer.on('open', () => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              peerInstance = peer;
-              resolve(true);
-            }
-          });
-
-          peer.on('connection', (conn) => {
-            conn.on('open', () => {
-              hostConnections.set(conn.peer, conn);
-              conn.send({
-                type: 'HOST_STATE',
-                state: buildHostSnapshot()
-              });
-            });
-            conn.on('data', (msg) => handleHostIncomingClientMessage(msg, conn));
-            conn.on('close', () => hostConnections.delete(conn.peer));
-            conn.on('error', () => hostConnections.delete(conn.peer));
-          });
-
-          peer.on('disconnected', () => {
-            if (peer && !peer.destroyed) {
-              try { peer.reconnect(); } catch (_) {}
-            }
-          });
-
-          peer.on('error', () => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve(false);
-            }
-          });
-        } catch (_) {
-          resolve(false);
-        }
-      });
-    }
-
-    function connectClientPeer(pin) {
-      return new Promise((resolve) => {
-        if (!window.Peer) {
-          resolve(false);
-          return;
-        }
-        try {
-          if (peerInstance) {
-            try { peerInstance.destroy(); } catch (_) {}
-            peerInstance = null;
-          }
-          const peer = new window.Peer({
-            debug: 0,
-            config: ICE_SERVERS_CONFIG
-          });
-
-          let settled = false;
-          const timer = setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              resolve(false);
-            }
-          }, 5500);
-
-          peer.on('open', () => {
-            peerInstance = peer;
-            const hostPeerId = `senai-braganca-host-${pin}`;
-            const conn = peer.connect(hostPeerId, { reliable: true });
-
-            conn.on('open', () => {
-              if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                clientPeerConn = conn;
-                resolve(true);
-              }
-            });
-
-            conn.on('data', (msg) => handleClientIncomingHostMessage(msg));
-
-            conn.on('close', () => {
-              clientPeerConn = null;
-            });
-
-            conn.on('error', () => {
-              if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                resolve(false);
-              }
-            });
-          });
-
-          peer.on('error', () => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve(false);
-            }
-          });
-        } catch (_) {
-          resolve(false);
-        }
-      });
-    }
-
-    function buildHostSnapshot() {
-      return {
-        pin: state.pin,
-        currentQuestion: state.currentQuestion,
-        revealed: state.revealed,
-        finished: state.finished,
-        participants: state.participants,
-        updatedAt: Date.now()
-      };
-    }
-
-    function handleHostIncomingClientMessage(msg, conn = null) {
-      if (!msg || typeof msg !== 'object') return;
-
-      if (msg.type === 'CLIENT_JOIN' && msg.studentId) {
-        const existing = state.participants[msg.studentId] || { score: 0, answers: {} };
-        state.participants[msg.studentId] = {
-          name: String(msg.name || 'Participante').slice(0, 24),
-          score: existing.score || 0,
-          answers: existing.answers || {},
-          lastSeen: Date.now()
-        };
-        persistSessionState();
-        broadcastHostState();
-        if (state.finished) renderSummaryScreen();
-        else renderInstructorScreen();
-      } else if (msg.type === 'CLIENT_ANSWER' && msg.studentId) {
-        const p = state.participants[msg.studentId] || {
-          name: String(msg.name || 'Participante').slice(0, 24),
-          score: 0,
-          answers: {}
-        };
-        p.answers = p.answers || {};
-        p.answers[msg.questionIndex] = msg.optionIndex;
-        p.score = countStudentCorrectAnswers(p.answers) * 250;
-        p.lastSeen = Date.now();
-        state.participants[msg.studentId] = p;
-        persistSessionState();
-        broadcastHostState();
-        if (state.finished) renderSummaryScreen();
-        else renderInstructorScreen();
-      } else if (msg.type === 'CLIENT_PING') {
-        if (msg.studentId && state.participants[msg.studentId]) {
-          state.participants[msg.studentId].lastSeen = Date.now();
-        }
-        const pongPayload = { type: 'HOST_PONG', ts: Date.now(), state: buildHostSnapshot() };
-        if (conn && conn.open) {
-          try { conn.send(pongPayload); } catch (_) {}
-        }
-        publishMqtt(state.pin, 'state', { type: 'HOST_STATE', state: buildHostSnapshot() }, true);
-      }
-    }
-
-    function handleClientIncomingHostMessage(msg) {
-      if (!msg || typeof msg !== 'object') return;
-      const hostState = msg.state || (msg.type === 'HOST_STATE' ? msg : null);
-      if (!hostState || typeof hostState.currentQuestion !== 'number') return;
-
-      const prevQ = state.currentQuestion;
-      state.currentQuestion = hostState.currentQuestion;
-      state.revealed = !!hostState.revealed;
-      state.finished = !!hostState.finished;
-      state.participants = hostState.participants || {};
-
-      if (prevQ !== state.currentQuestion) {
-        state.localSelectedOption = null;
-      }
-
-      persistSessionState();
-
-      if (state.finished) {
-        renderSummaryScreen();
-      } else {
-        switchView('viewStudent');
-        renderStudentScreen();
-      }
-    }
-
-    async function broadcastHostState() {
-      if (state.offlineMode) return;
-      const snapshot = buildHostSnapshot();
-      persistSessionState();
-
-      // 1. Envia via WebRTC (P2P / TURN) para todos os clientes conectados
-      hostConnections.forEach((conn) => {
-        if (conn && conn.open) {
-          try { conn.send({ type: 'HOST_STATE', state: snapshot }); } catch (_) {}
-        }
-      });
-
-      // 2. Envia via MQTT WSS (Retained message para quem conectar depois ou atrás de firewall)
-      publishMqtt(state.pin, 'state', { type: 'HOST_STATE', state: snapshot }, true);
-
-      // 3. Sincroniza com Firestore se disponível
-      await syncInstructorStateToFirestore();
-    }
-
-    function startHeartbeatLoop() {
-      stopHeartbeatLoop();
-      heartbeatTimer = setInterval(() => {
-        if (state.offlineMode || state.demoClientMode) return;
-
-        if (state.role === 'instructor') {
-          broadcastHostState();
-        } else if (state.role === 'student') {
-          const pingMsg = {
-            type: 'CLIENT_PING',
-            studentId: state.studentId,
-            name: state.studentName,
-            ts: Date.now()
-          };
-          let sent = false;
-          if (clientPeerConn && clientPeerConn.open) {
-            try {
-              clientPeerConn.send(pingMsg);
-              sent = true;
-            } catch (_) {}
-          }
-          if (publishMqtt(state.pin, 'client', pingMsg, false)) {
-            sent = true;
-          }
-          if (!sent) {
-            ensureClientTransportAlive();
-          }
-        }
-      }, 3000);
-    }
-
+// ... existing code ... -->
     function stopHeartbeatLoop() {
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
@@ -1460,9 +1022,41 @@
       }
     }
 
+    function syncSessionSnapshot() {
+      if (!state.role || !state.pin) return;
+      writePersistedSession({
+        role: state.role,
+        offlineMode: state.offlineMode,
+        pin: state.pin,
+        studentId: state.studentId,
+        studentName: state.studentName,
+        studentScore: state.studentScore,
+        studentAnswers: state.studentAnswers,
+        currentQuestion: state.currentQuestion,
+        revealed: state.revealed,
+        finished: state.finished,
+        participants: state.participants
+      });
+    }
+
+    async function ensureHostTransportAlive() {
+      if (state.role !== 'instructor' || state.offlineMode || !state.pin) return;
+      syncSessionSnapshot();
+      if (!mqttClient || !mqttClient.connected) {
+        await connectMqttLayer(state.pin, (_, payload) => {
+          handleHostIncomingClientMessage(payload);
+        });
+      }
+      if (!peerInstance || peerInstance.destroyed || peerInstance.disconnected) {
+        await initHostPeer(state.pin);
+      }
+      await broadcastHostState();
+    }
+
     async function ensureClientTransportAlive() {
       if (state.role !== 'student' || state.demoClientMode || !state.pin) return;
       reconnectAttempts++;
+      syncSessionSnapshot();
       if (!mqttClient || !mqttClient.connected) {
         await connectMqttLayer(state.pin, (_, payload) => {
           handleClientIncomingHostMessage(payload);
@@ -1471,7 +1065,7 @@
       if (!clientPeerConn || !clientPeerConn.open) {
         await connectClientPeer(state.pin);
       }
-      // Reanuncia presença e respostas após reconexão automática
+      // Reanuncia presença e respostas já registradas após reconexão automática
       const joinPayload = {
         type: 'CLIENT_JOIN',
         studentId: state.studentId,
@@ -1481,1219 +1075,81 @@
         try { clientPeerConn.send(joinPayload); } catch (_) {}
       }
       publishMqtt(state.pin, 'client', joinPayload, false);
+
+      Object.entries(state.studentAnswers || {}).forEach(([qIdx, optIdx]) => {
+        const ansPayload = {
+          type: 'CLIENT_ANSWER',
+          studentId: state.studentId,
+          name: state.studentName,
+          questionIndex: Number(qIdx),
+          optionIndex: Number(optIdx)
+        };
+        if (clientPeerConn && clientPeerConn.open) {
+          try { clientPeerConn.send(ansPayload); } catch (_) {}
+        }
+        publishMqtt(state.pin, 'client', ansPayload, false);
+      });
     }
 
     function teardownAllNetworkTransports() {
-      stopHeartbeatLoop();
-      releaseScreenWakeLock();
-      hostConnections.clear();
-      if (clientPeerConn) {
-        try { clientPeerConn.close(); } catch (_) {}
-        clientPeerConn = null;
-      }
-      if (peerInstance) {
-        try { peerInstance.destroy(); } catch (_) {}
-        peerInstance = null;
-      }
-      if (mqttClient) {
-        try { mqttClient.end(true); } catch (_) {}
-        mqttClient = null;
-      }
-      if (unsubscribeSession) {
-        unsubscribeSession();
-        unsubscribeSession = null;
-      }
-    }
-
-    async function initFirebase() {
-      try {
-        if (typeof __firebase_config === 'undefined') return false;
-        const firebaseConfig = JSON.parse(__firebase_config);
-        const app = initializeApp(firebaseConfig);
-        db = getFirestore(app);
-        auth = getAuth(app);
-
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
-        }
-        currentUser = auth.currentUser;
-        firebaseReady = !!currentUser;
-        return firebaseReady;
-      } catch (err) {
-        firebaseReady = false;
-        return false;
-      }
-    }
-
-    // ---------------------------------------------------------
-    // 3. UTILITÁRIOS DE INTERFACE & NAVEGAÇÃO
-    // ---------------------------------------------------------
-    function showToast(msg, type = 'info') {
-      const container = document.getElementById('toastContainer');
-      const colors = {
-        info: 'bg-[#002F6C] border-[#0072CE] text-white',
-        success: 'bg-[#065F46] border-[#10B981] text-white',
-        error: 'bg-[#991B1B] border-[#EF4444] text-white'
-      };
-      const el = document.createElement('div');
-      el.className = `px-4 py-3 border-2 text-xs sm:text-sm font-bold anim-pop flex items-center gap-2 ${colors[type] || colors.info}`;
-      el.innerHTML = `${type === 'error' ? TECH_ICONS.alert : TECH_ICONS.check}<span>${escapeHtml(msg)}</span>`;
-      container.appendChild(el);
-      setTimeout(() => {
-        el.style.opacity = '0';
-        el.style.transition = 'opacity 0.25s ease';
-        setTimeout(() => el.remove(), 250);
-      }, 3200);
-    }
-
-    function switchView(viewId) {
-      ['viewLanding', 'viewInstructor', 'viewStudent', 'viewSummary'].forEach(id => {
-        document.getElementById(id).classList.add('hidden');
-      });
-      document.getElementById(viewId).classList.remove('hidden');
-    }
-
-    window.resetToHome = function() {
-      teardownAllNetworkTransports();
-      clearPersistedSession();
-      state.role = null;
-      state.revealed = false;
-      state.finished = false;
-      state.demoClientMode = false;
-      state.localSelectedOption = null;
-      document.getElementById('headerControls').classList.add('hidden');
-      switchView('viewLanding');
-    };
-
-    window.toggleQrModal = function(show) {
-      const modal = document.getElementById('qrModal');
-      if (show) {
-        modal.classList.remove('hidden');
-        generateQrCode();
-      } else {
-        modal.classList.add('hidden');
-      }
-    };
-
-    window.toggleQrFullscreenSize = function() {
-      qrZoomed = !qrZoomed;
-      const btn = document.getElementById('btnToggleQrZoom');
-      if (btn) {
-        btn.textContent = qrZoomed ? 'Reduzir Tamanho do QR Code' : 'Ampliar QR Code (Leitura à Distância)';
-      }
-      generateQrCode();
-    };
-
-    function generateQrCode() {
-      const qrBox = document.getElementById('qrcodeCanvas');
-      qrBox.innerHTML = '';
-      const baseUrl = window.location.href.split('?')[0].split('#')[0];
-      const joinUrl = `${baseUrl}?pin=${state.pin}`;
-      document.getElementById('modalPinText').textContent = state.pin;
-      document.getElementById('shareUrlInput').value = joinUrl;
-
-      const qrSize = qrZoomed ? Math.min(280, window.innerWidth - 96) : 185;
-
-      if (window.QRCode) {
-        new QRCode(qrBox, {
-          text: joinUrl,
-          width: qrSize,
-          height: qrSize,
-          colorDark: "#002F6C",
-          colorLight: "#FFFFFF",
-          correctLevel: QRCode.CorrectLevel.M
-        });
-      }
-    }
-
-    window.copyDirectJoinUrl = function() {
-      const baseUrl = window.location.href.split('?')[0].split('#')[0];
-      const joinUrl = `${baseUrl}?pin=${state.pin}`;
-      copyTextToClipboard(joinUrl);
-      showToast(`Link direto com PIN ${state.pin} copiado!`, 'success');
-    };
-
-    window.copyShareLink = function() {
-      const input = document.getElementById('shareUrlInput');
-      copyTextToClipboard(input.value);
-      showToast('URL da sessão copiada para a área de transferência.', 'success');
-    };
-
-    function copyTextToClipboard(text) {
-      const tempInput = document.createElement('input');
-      tempInput.value = text;
-      document.body.appendChild(tempInput);
-      tempInput.select();
-      tempInput.setSelectionRange(0, 99999);
-      document.execCommand('copy');
-      document.body.removeChild(tempInput);
-    }
-
-    // ---------------------------------------------------------
-    // 4. MODO INSTRUTOR (CRIAÇÃO DE SALA HÍBRIDA CELULAR/NOTEBOOK)
-    // ---------------------------------------------------------
-    window.startInstructorSession = async function(forceOffline = false, restoredState = null) {
-      teardownAllNetworkTransports();
-
-      state.role = 'instructor';
-      state.currentQuestion = restoredState ? restoredState.currentQuestion : 0;
-      state.revealed = restoredState ? restoredState.revealed : false;
-      state.finished = restoredState ? restoredState.finished : false;
-      state.participants = restoredState ? (restoredState.participants || {}) : {};
-      state.localSelectedOption = null;
-      state.pin = restoredState ? restoredState.pin : String(Math.floor(1000 + Math.random() * 9000));
-
-      document.getElementById('headerControls').classList.remove('hidden');
-      document.getElementById('pinBadge').classList.remove('hidden');
-      document.getElementById('headerPinValue').textContent = state.pin;
-      document.getElementById('instQuickPin').textContent = state.pin;
-      document.getElementById('btnShowQrHeader').classList.remove('hidden');
-
-      const connText = document.getElementById('connectionText');
-      const transportBadge = document.getElementById('instTransportBadge');
-
-      if (forceOffline || !navigator.onLine) {
-        state.offlineMode = true;
-        connText.textContent = 'BANCADA OFFLINE';
-        transportBadge.textContent = 'MODO LOCAL OFFLINE';
-        showToast('Modo Bancada Offline ativo. Clique nas alternativas para simular.', 'info');
-      } else {
-        state.offlineMode = false;
-        connText.textContent = 'CONECTANDO REDE...';
-        transportBadge.textContent = 'INICIALIZANDO CANAIS...';
-
-        // Ativa Wake Lock para impedir suspensão da tela do celular/notebook
-        await requestScreenWakeLock();
-
-        // Inicializa em paralelo todas as camadas de rede disponíveis
-        const [mqttOk, peerOk, fbOk] = await Promise.all([
-          connectMqttLayer(state.pin, (_, payload) => {
-            handleHostIncomingClientMessage(payload);
-          }),
-          initHostPeer(state.pin),
-          firebaseReady ? Promise.resolve(true) : initFirebase()
-        ]);
-
-        const activeLayers = [];
-        if (peerOk) activeLayers.push('TURN/P2P');
-        if (mqttOk) activeLayers.push('NUVEM WSS');
-        if (fbOk) activeLayers.push('FIRESTORE');
-
-        if (activeLayers.length === 0) {
-          state.offlineMode = true;
-          connText.textContent = 'BANCADA OFFLINE';
-          transportBadge.textContent = 'SEM INTERNET • MODO LOCAL';
-          showToast('Sem conexão externa. Alternado automaticamente para Modo Local.', 'error');
-        } else {
-          const label = activeLayers.join(' + ');
-          connText.textContent = `SALA ATIVA • ${state.pin}`;
-          transportBadge.textContent = `CANAL: ${label}`;
-
-          if (fbOk) {
-            await syncInstructorStateToFirestore();
-            listenToSession(state.pin);
-          }
-
-          await broadcastHostState();
-          startHeartbeatLoop();
-          persistSessionState();
-
-          if (!restoredState) {
-            toggleQrModal(true);
-          }
-          showToast(`Sala ${state.pin} ativa (${label}). Tela protegida contra bloqueio.`, 'success');
-        }
-      }
-
-      switchView('viewInstructor');
-      renderInstructorScreen();
-    };
-
-    async function syncInstructorStateToFirestore() {
-      if (state.offlineMode || !db || !currentUser) return;
-      try {
-        const sessionRef = doc(db, 'artifacts', appId, 'public', 'data', 'senai_sessions', state.pin);
-        await setDoc(sessionRef, {
-          pin: state.pin,
-          currentQuestion: state.currentQuestion,
-          revealed: state.revealed,
-          finished: state.finished,
-          participants: state.participants,
-          updatedAt: Date.now()
-        }, { merge: true });
-      } catch (_) {}
-    }
-
-    function listenToSession(pin) {
-      if (unsubscribeSession) unsubscribeSession();
-      if (!db || !currentUser) return;
-
-      const sessionRef = doc(db, 'artifacts', appId, 'public', 'data', 'senai_sessions', pin);
-      unsubscribeSession = onSnapshot(sessionRef, (snap) => {
-        if (!snap.exists()) return;
-        const data = snap.data();
-
-        if (state.role === 'instructor') {
-          if (data.participants) {
-            state.participants = { ...state.participants, ...data.participants };
-          }
-          if (state.finished) {
-            renderSummaryScreen();
-          } else {
-            renderInstructorScreen();
-          }
-        } else if (state.role === 'student') {
-          handleClientIncomingHostMessage({ type: 'HOST_STATE', state: data });
-        }
-      }, () => {});
-    }
-
-    window.instructorRevealAnswer = async function() {
-      const q = QUESTIONS[state.currentQuestion];
-      state.localSelectedOption = q.correctIndex;
-      state.revealed = true;
-      await broadcastHostState();
-      renderInstructorScreen();
-    };
-
-    window.instructorNextQuestion = async function() {
-      if (state.currentQuestion < QUESTIONS.length - 1) {
-        state.currentQuestion += 1;
-        state.revealed = false;
-        state.localSelectedOption = null;
-        await broadcastHostState();
-        renderInstructorScreen();
-      } else {
-        state.finished = true;
-        await broadcastHostState();
-        renderSummaryScreen();
-      }
-    };
-
-    // Aciona revisão imediata de uma questão específica a partir do painel de reforço
-    window.instructorReviewSpecificQuestion = async function(qIndex) {
-      state.finished = false;
-      state.currentQuestion = qIndex;
-      state.revealed = true;
-      state.localSelectedOption = QUESTIONS[qIndex].correctIndex;
-      await broadcastHostState();
-      switchView('viewInstructor');
-      renderInstructorScreen();
-      showToast(`Revisão técnica ativada: ${QUESTIONS[qIndex].shortLabel}`, 'info');
-    };
-
-    window.restartQuizSameSession = async function() {
-      state.currentQuestion = 0;
-      state.revealed = false;
-      state.finished = false;
-      state.localSelectedOption = null;
-      if (state.role === 'instructor') {
-        await broadcastHostState();
-        switchView('viewInstructor');
-        renderInstructorScreen();
-      } else {
-        switchView('viewStudent');
-        renderStudentScreen();
-      }
-    };
-
-    window.instructorSimulateOption = function(optIndex) {
-      state.localSelectedOption = optIndex;
-      state.revealed = true;
-      broadcastHostState();
-      renderInstructorScreen();
-    };
-
-    function renderInstructorScreen() {
-      const q = QUESTIONS[state.currentQuestion];
-      document.getElementById('instQuestionBadge').textContent = `CENÁRIO 0${state.currentQuestion + 1} / 0${QUESTIONS.length}`;
-      document.getElementById('instTopicTag').textContent = q.topic;
-      document.getElementById('instQuestionTitle').textContent = q.question;
-
-      const nextLabel = document.getElementById('btnNextQuestionLabel');
-      nextLabel.textContent = state.currentQuestion === QUESTIONS.length - 1 ? 'Abrir Diagnóstico Final' : 'Próximo Cenário';
-
-      const participantEntries = Object.entries(state.participants || {});
-      document.getElementById('instParticipantCount').textContent = participantEntries.length;
-
-      const optionCounts = [0, 0, 0, 0];
-      let totalAnswersThisQ = 0;
-      participantEntries.forEach(([_, p]) => {
-        if (p.answers && typeof p.answers[state.currentQuestion] === 'number') {
-          const chosen = p.answers[state.currentQuestion];
-          if (optionCounts[chosen] !== undefined) optionCounts[chosen]++;
-          totalAnswersThisQ++;
-        }
-      });
-      document.getElementById('instAnswerCount').textContent = totalAnswersThisQ;
-
-      const pListEl = document.getElementById('instParticipantsList');
-      if (participantEntries.length === 0) {
-        pListEl.innerHTML = `<span class="text-xs text-slate-500">Nenhum terminal remoto conectado (escaneie o QR Code ou clique nos parâmetros acima para simular).</span>`;
-      } else {
-        pListEl.innerHTML = participantEntries.map(([_, p]) => {
-          const answered = p.answers && typeof p.answers[state.currentQuestion] === 'number';
-          const correctCount = countStudentCorrectAnswers(p.answers || {});
-          const pct = Math.round((correctCount / QUESTIONS.length) * 100);
-          return `
-            <span class="px-3 py-1 text-xs font-mono-tech font-bold border flex items-center gap-1.5 ${answered ? 'bg-emerald-50 border-emerald-600 text-emerald-900' : 'bg-[#E6F0FA] border-[#0072CE]/40 text-[#004796]'}">
-              <span class="w-2 h-2 ${answered ? 'bg-emerald-600' : 'bg-[#FF6B00]'}"></span>
-              ${escapeHtml(p.name)} [${pct}%]
-            </span>
-          `;
-        }).join('');
-      }
-
-      let animState = 'idle';
-      if (state.revealed) {
-        if (state.localSelectedOption !== null && state.localSelectedOption !== q.correctIndex) {
-          animState = 'wrong';
-        } else {
-          animState = 'correct';
-        }
-      }
-      document.getElementById('instSvgStage').innerHTML = q.renderSvg(animState, state.localSelectedOption);
-
-      const expEl = document.getElementById('instTechExplanation');
-      if (state.revealed) {
-        expEl.classList.remove('hidden');
-        expEl.innerHTML = `<strong class="text-[#004796] font-mono-tech uppercase text-xs flex items-center gap-1.5 mb-1">${TECH_ICONS.scope} PARECER TÉCNICO DE ENGENHARIA (SENAI / NBR 14565):</strong> ${q.industryWhy}`;
-      } else {
-        expEl.classList.add('hidden');
-      }
-
-      const letters = ['A', 'B', 'C', 'D'];
-      const optListEl = document.getElementById('instOptionsList');
-      optListEl.innerHTML = q.options.map((optText, idx) => {
-        const count = optionCounts[idx];
-        const pct = totalAnswersThisQ > 0 ? Math.round((count / totalAnswersThisQ) * 100) : 0;
-        const isCorrect = idx === q.correctIndex;
-
-        let cardStyle = 'bg-[#F1F5F9] border-[#CBD5E1] hover:border-[#004796] text-slate-800';
-        let badgeStyle = 'bg-[#002F6C] text-white';
-
-        if (state.revealed) {
-          if (isCorrect) {
-            cardStyle = 'bg-emerald-50 border-emerald-600 text-emerald-950';
-            badgeStyle = 'bg-emerald-700 text-white';
-          } else if (state.localSelectedOption === idx) {
-            cardStyle = 'bg-red-50 border-red-600 text-red-950';
-            badgeStyle = 'bg-red-700 text-white';
-          } else {
-            cardStyle = 'bg-slate-100 border-slate-200 text-slate-400 opacity-75';
-            badgeStyle = 'bg-slate-400 text-white';
-          }
-        }
-
-        return `
-          <button onclick="instructorSimulateOption(${idx})" class="w-full text-left p-3 border-2 transition relative overflow-hidden ${cardStyle}">
-            <div class="absolute inset-y-0 left-0 bg-[#0072CE]/15 transition-all duration-300" style="width: ${pct}%"></div>
-            <div class="relative flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5">
-                <span class="w-7 h-7 flex items-center justify-center font-mono-tech font-extrabold text-xs shrink-0 ${badgeStyle}">
-                  ${letters[idx]}
-                </span>
-                <span class="text-xs sm:text-sm font-bold">${optText}</span>
-              </div>
-              <span class="text-xs font-mono-tech font-extrabold text-[#004796] shrink-0">
-                ${count} (${pct}%)
-              </span>
-            </div>
-          </button>
-        `;
-      }).join('');
-    }
-
-    // ---------------------------------------------------------
-    // 5. MODO ALUNO / AVALIADOR (SMARTPHONE / TABLET / NOTEBOOK)
-    // ---------------------------------------------------------
-    function setJoinButtonLoading(loading, labelText = 'Conectar Terminal à Rede') {
-      const btn = document.getElementById('btnJoinStudent');
-      const lbl = document.getElementById('btnJoinStudentLabel');
-      if (btn) btn.disabled = loading;
-      if (lbl) lbl.textContent = labelText;
-    }
-
-    function showStudentConnectError(title, detail) {
-      const box = document.getElementById('studentConnectErrorBox');
-      const tEl = document.getElementById('studentConnectErrorTitle');
-      const dEl = document.getElementById('studentConnectErrorDetail');
-      if (tEl) tEl.textContent = title;
-      if (dEl) dEl.textContent = detail;
-      if (box) box.classList.remove('hidden');
-    }
-
-    function hideStudentConnectError() {
-      const box = document.getElementById('studentConnectErrorBox');
-      if (box) box.classList.add('hidden');
-    }
-
-    window.joinStudentDemoFallback = function() {
-      const nameVal = document.getElementById('inputStudentName').value.trim() || 'Avaliador Local';
-      const pinVal = document.getElementById('inputStudentPin').value.replace(/\D/g, '').slice(0, 4) || '0000';
-
-      hideStudentConnectError();
-      state.role = 'student';
-      state.demoClientMode = true;
-      state.pin = pinVal;
-      state.studentName = nameVal;
-      state.studentId = `demo_${Date.now()}`;
-      state.studentScore = 0;
-      state.studentAnswers = {};
-      state.currentQuestion = 0;
-      state.revealed = false;
-      state.finished = false;
-      state.localSelectedOption = null;
-
-      document.getElementById('headerControls').classList.remove('hidden');
-      document.getElementById('pinBadge').classList.remove('hidden');
-      document.getElementById('headerPinValue').textContent = state.pin;
-      document.getElementById('connectionText').textContent = 'MODO DEMO LOCAL';
-      document.getElementById('stuDisplayName').textContent = state.studentName;
-      document.getElementById('stuAvatar').textContent = state.studentName.substring(0, 2).toUpperCase();
-
-      switchView('viewStudent');
-      renderStudentScreen();
-      showToast('Modo Demonstração Local ativado no dispositivo.', 'info');
-    };
-
-    window.joinStudentSession = async function() {
-      hideStudentConnectError();
-      const rawPin = document.getElementById('inputStudentPin').value.replace(/\D/g, '').slice(0, 6);
-      document.getElementById('inputStudentPin').value = rawPin;
-      const nameVal = document.getElementById('inputStudentName').value.trim();
-
-      if (!rawPin || rawPin.length < 4) {
-        showToast('Informe o PIN de 4 dígitos exibido na tela do instrutor.', 'error');
-        document.getElementById('inputStudentPin').focus();
-        return;
-      }
-      if (!nameVal) {
-        showToast('Informe sua identificação para registrar o terminal.', 'error');
-        document.getElementById('inputStudentName').focus();
-        return;
-      }
-
-      if (!navigator.onLine) {
-        showStudentConnectError(
-          'DISPOSITIVO SEM ACESSO À INTERNET',
-          'Ative o Wi-Fi ou os dados móveis (4G/5G) e toque em Tentar Novamente, ou entre no Modo Local.'
-        );
-        return;
-      }
-
-      setJoinButtonLoading(true, 'Sincronizando Rede Híbrida...');
-      teardownAllNetworkTransports();
-
-      const clientUid = `stu_${rawPin}_${nameVal.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10)}_${Math.random().toString(36).substring(2, 6)}`;
-
-      state.role = 'student';
-      state.demoClientMode = false;
-      state.pin = rawPin;
-      state.studentName = nameVal;
-      state.studentId = clientUid;
-      state.studentScore = 0;
-      state.studentAnswers = {};
-      state.currentQuestion = 0;
-      state.revealed = false;
-      state.finished = false;
-      state.localSelectedOption = null;
-
-      await requestScreenWakeLock();
-
-      let receivedInitialHostState = false;
-      const onHostPacket = (payload) => {
-        receivedInitialHostState = true;
-        handleClientIncomingHostMessage(payload);
-      };
-
-      // Tenta conectar simultaneamente via MQTT WSS e WebRTC (STUN/TURN)
-      const [mqttOk, peerOk, fbOk] = await Promise.all([
-        connectMqttLayer(rawPin, (_, payload) => onHostPacket(payload)),
-        connectClientPeer(rawPin),
-        firebaseReady ? Promise.resolve(true) : initFirebase()
-      ]);
-
-      let fbSessionExists = false;
-      if (fbOk && db && currentUser) {
-        try {
-          const sessionRef = doc(db, 'artifacts', appId, 'public', 'data', 'senai_sessions', rawPin);
-          const snap = await getDoc(sessionRef);
-          if (snap.exists()) {
-            fbSessionExists = true;
-            const d = snap.data();
-            state.currentQuestion = d.currentQuestion ?? 0;
-            state.revealed = !!d.revealed;
-            state.finished = !!d.finished;
-            state.participants = d.participants || {};
-            await updateDoc(sessionRef, {
-              [`participants.${state.studentId}`]: {
-                name: state.studentName,
-                score: 0,
-                answers: {}
-              }
-            });
-            listenToSession(rawPin);
-          }
-        } catch (_) {}
-      }
-
-      const joinMsg = {
-        type: 'CLIENT_JOIN',
-        studentId: state.studentId,
-        name: state.studentName
-      };
-
-      if (peerOk && clientPeerConn && clientPeerConn.open) {
-        try { clientPeerConn.send(joinMsg); } catch (_) {}
-      }
-      if (mqttOk) {
-        publishMqtt(rawPin, 'client', joinMsg, false);
-        // Solicita estado atual ao Host imediatamente
-        publishMqtt(rawPin, 'client', { type: 'CLIENT_PING', studentId: state.studentId, name: state.studentName, ts: Date.now() }, false);
-      }
-
-      // Aguarda até 1.5s pelo pacote de estado retido caso tenha entrado via MQTT WSS
-      if (!peerOk && !fbSessionExists && mqttOk && !receivedInitialHostState) {
-        await new Promise(r => setTimeout(r, 1500));
-      }
-
-      setJoinButtonLoading(false);
-
-      if (!peerOk && !mqttOk && !fbSessionExists) {
-        teardownAllNetworkTransports();
-        state.role = null;
-        showStudentConnectError(
-          'NÃO FOI POSSÍVEL ALCANÇAR A SALA',
-          `Verifique se o PIN ${rawPin} está correto e se a tela do celular/notebook do instrutor está aberta e ativa.`
-        );
-        return;
-      }
-
-      const activeChannel = peerOk ? 'TURN/P2P + WSS' : (mqttOk ? 'NUVEM WSS' : 'FIRESTORE');
-      document.getElementById('headerControls').classList.remove('hidden');
-      document.getElementById('pinBadge').classList.remove('hidden');
-      document.getElementById('headerPinValue').textContent = state.pin;
-      document.getElementById('connectionText').textContent = `CONECTADO (${activeChannel})`;
-      document.getElementById('stuDisplayName').textContent = state.studentName;
-      document.getElementById('stuAvatar').textContent = state.studentName.substring(0, 2).toUpperCase();
-
-      persistSessionState();
-      startHeartbeatLoop();
-      switchView('viewStudent');
-      renderStudentScreen();
-      showToast(`Terminal registrado: ${state.studentName}`, 'success');
-    };
-
-    window.submitStudentAnswer = async function(optIndex) {
-      if (state.localSelectedOption !== null) return;
-      state.localSelectedOption = optIndex;
-      state.studentAnswers[state.currentQuestion] = optIndex;
-
-      if (navigator.vibrate) {
-        navigator.vibrate(optIndex === QUESTIONS[state.currentQuestion].correctIndex ? [40, 30, 60] : [120]);
-      }
-
-      const q = QUESTIONS[state.currentQuestion];
-      const isCorrect = optIndex === q.correctIndex;
-      const earned = isCorrect ? 250 : 0;
-      state.studentScore += earned;
-
-      persistSessionState();
-      renderStudentScreen();
-
-      if (state.demoClientMode) {
-        // Avança automaticamente no modo demo local após 2.2s para avaliação individual
-        setTimeout(() => {
-          if (!state.demoClientMode) return;
-          if (state.currentQuestion < QUESTIONS.length - 1) {
-            state.currentQuestion++;
-            state.localSelectedOption = null;
-            renderStudentScreen();
-          } else {
-            state.finished = true;
-            state.participants[state.studentId] = {
-              name: state.studentName,
-              score: state.studentScore,
-              answers: state.studentAnswers
-            };
-            renderSummaryScreen();
-          }
-        }, 2200);
-        return;
-      }
-
-      const answerMsg = {
-        type: 'CLIENT_ANSWER',
-        studentId: state.studentId,
-        name: state.studentName,
-        questionIndex: state.currentQuestion,
-        optionIndex: optIndex
-      };
-
-      // Envia por todas as camadas ativas simultaneamente
-      if (clientPeerConn && clientPeerConn.open) {
-        try { clientPeerConn.send(answerMsg); } catch (_) {}
-      }
-      publishMqtt(state.pin, 'client', answerMsg, false);
-
-      if (db && currentUser && state.pin) {
-        try {
-          const sessionRef = doc(db, 'artifacts', appId, 'public', 'data', 'senai_sessions', state.pin);
-          await updateDoc(sessionRef, {
-            [`participants.${state.studentId}.answers.${state.currentQuestion}`]: optIndex,
-            [`participants.${state.studentId}.score`]: state.studentScore
-          });
-        } catch (_) {}
-      }
-    };
-
-    function renderStudentScreen() {
-      const q = QUESTIONS[state.currentQuestion];
-      document.getElementById('stuQuestionBadge').textContent = `0${state.currentQuestion + 1} / 0${QUESTIONS.length}`;
-      document.getElementById('stuTopicTag').textContent = q.topic;
-      document.getElementById('stuQuestionTitle').textContent = q.question;
-
-      const myParticipant = state.participants[state.studentId];
-      const mergedAnswers = {
-        ...state.studentAnswers,
-        ...(myParticipant && myParticipant.answers ? myParticipant.answers : {})
-      };
-      state.studentAnswers = mergedAnswers;
-
-      if (typeof mergedAnswers[state.currentQuestion] === 'number') {
-        state.localSelectedOption = mergedAnswers[state.currentQuestion];
-      }
-
-      const correctCount = countStudentCorrectAnswers(mergedAnswers);
-      const currentPct = Math.round((correctCount / QUESTIONS.length) * 100);
-      document.getElementById('stuScore').textContent = `${currentPct}%`;
-
-      const hasAnswered = state.localSelectedOption !== null;
-      const isCorrect = state.localSelectedOption === q.correctIndex;
-
-      let animState = 'idle';
-      if (hasAnswered) {
-        animState = isCorrect ? 'correct' : 'wrong';
-      } else if (state.revealed) {
-        animState = 'correct';
-      }
-      document.getElementById('stuSvgStage').innerHTML = q.renderSvg(animState, state.localSelectedOption);
-
-      const banner = document.getElementById('stuFeedbackBanner');
-      if (hasAnswered) {
-        banner.classList.remove('hidden');
-        if (isCorrect) {
-          banner.className = 'p-3.5 bg-emerald-50 border-2 border-emerald-600 text-emerald-950 text-xs sm:text-sm font-medium anim-pop';
-          banner.innerHTML = `<strong class="font-mono-tech uppercase text-emerald-800 flex items-center gap-1.5 mb-1">${TECH_ICONS.check} DIAGNÓSTICO APROVADO (+25%)</strong>${q.industryWhy}`;
-        } else {
-          banner.className = 'p-3.5 bg-red-50 border-2 border-red-600 text-red-950 text-xs sm:text-sm font-medium anim-pop';
-          banner.innerHTML = `<strong class="font-mono-tech uppercase text-red-800 flex items-center gap-1.5 mb-1">${TECH_ICONS.alert} NÃO CONFORMIDADE TÉCNICA</strong>${q.industryWhy}`;
-        }
-      } else {
-        banner.classList.add('hidden');
-      }
-
-      const letters = ['A', 'B', 'C', 'D'];
-      const optList = document.getElementById('stuOptionsList');
-      optList.innerHTML = q.options.map((optText, idx) => {
-        let btnClass = 'bg-[#F1F5F9] border-[#CBD5E1] hover:border-[#004796] text-slate-900 active:bg-[#E6F0FA]';
-        let badgeClass = 'bg-[#002F6C] text-white';
-
-        if (hasAnswered || state.revealed) {
-          if (idx === q.correctIndex) {
-            btnClass = 'bg-emerald-50 border-emerald-600 text-emerald-950';
-            badgeClass = 'bg-emerald-700 text-white';
-          } else if (idx === state.localSelectedOption) {
-            btnClass = 'bg-red-50 border-red-600 text-red-950';
-            badgeClass = 'bg-red-700 text-white';
-          } else {
-            btnClass = 'bg-slate-100 border-slate-200 text-slate-400 opacity-70';
-            badgeClass = 'bg-slate-400 text-white';
-          }
-        }
-
-        return `
-          <button ${hasAnswered ? 'disabled' : ''} onclick="submitStudentAnswer(${idx})" class="w-full min-h-[54px] text-left p-3.5 border-2 transition flex items-center gap-3 ${btnClass}">
-            <span class="w-8 h-8 flex items-center justify-center font-mono-tech font-extrabold text-xs shrink-0 ${badgeClass}">
-              ${letters[idx]}
-            </span>
-            <span class="text-xs sm:text-sm font-bold">${optText}</span>
-          </button>
-        `;
-      }).join('');
-    }
-
-    // ---------------------------------------------------------
-    // 6. CÁLCULOS E GRÁFICOS PEDAGÓGICOS EM TEMPO REAL
-    // ---------------------------------------------------------
-    function countStudentCorrectAnswers(answersMap) {
-      let correct = 0;
-      QUESTIONS.forEach((q, idx) => {
-        if (answersMap && typeof answersMap[idx] === 'number' && answersMap[idx] === q.correctIndex) {
-          correct++;
-        }
-      });
-      return correct;
-    }
-
-    function computeAnalytics() {
-      const entries = Object.entries(state.participants || {});
-      const totalStudents = entries.length;
-
-      // Percentual por questão
-      const questionStats = QUESTIONS.map((q, qIdx) => {
-        let answered = 0;
-        let correct = 0;
-        entries.forEach(([_, p]) => {
-          if (p.answers && typeof p.answers[qIdx] === 'number') {
-            answered++;
-            if (p.answers[qIdx] === q.correctIndex) correct++;
-          }
-        });
-        const pct = answered > 0 ? Math.round((correct / answered) * 100) : 0;
-        return { qIdx, shortLabel: q.shortLabel, competency: q.competency, answered, correct, pct };
-      });
-
-      // Análise individual por aluno
-      let totalAnswersAll = 0;
-      let totalCorrectAll = 0;
-
-      const studentStats = entries.map(([uid, p]) => {
-        const answers = p.answers || {};
-        let answeredCount = 0;
-        let correctCount = 0;
-        const missedQuestions = [];
-
-        QUESTIONS.forEach((q, qIdx) => {
-          if (typeof answers[qIdx] === 'number') {
-            answeredCount++;
-            if (answers[qIdx] === q.correctIndex) {
-              correctCount++;
-            } else {
-              missedQuestions.push({ qIdx, shortLabel: q.shortLabel, competency: q.competency });
-            }
-          }
-        });
-
-        totalAnswersAll += answeredCount;
-        totalCorrectAll += correctCount;
-
-        const accuracyPct = Math.round((correctCount / QUESTIONS.length) * 100);
-        const errorCount = missedQuestions.length;
-        return {
-          uid,
-          name: p.name || 'Participante',
-          answeredCount,
-          correctCount,
-          errorCount,
-          accuracyPct,
-          missedQuestions
-        };
-      });
-
-      const classAvgPct = totalAnswersAll > 0 ? Math.round((totalCorrectAll / totalAnswersAll) * 100) : 0;
-
-      // Ordena do aluno que MAIS ERROU para o que menos errou
-      const studentsByMostErrors = [...studentStats].sort((a, b) => {
-        if (b.errorCount !== a.errorCount) return b.errorCount - a.errorCount;
-        return a.accuracyPct - b.accuracyPct;
-      });
-
-      // Competência mais crítica (menor % de acertos entre questões respondidas)
-      const answeredQs = questionStats.filter(s => s.answered > 0);
-      const weakestQ = answeredQs.length > 0
-        ? [...answeredQs].sort((a, b) => a.pct - b.pct)[0]
-        : questionStats[0];
-
-      return {
-        totalStudents,
-        totalAnswersAll,
-        classAvgPct,
-        questionStats,
-        studentsByMostErrors,
-        weakestQ
-      };
-    }
-
-    function renderSummaryScreen() {
-      switchView('viewSummary');
-      const analytics = computeAnalytics();
-
-      const instView = document.getElementById('instructorAnalyticsView');
-      const stuView = document.getElementById('studentAnalyticsView');
-      const btnRestart = document.getElementById('btnRestartSessionFinal');
-
-      if (state.role === 'student') {
-        instView.classList.add('hidden');
-        stuView.classList.remove('hidden');
-        btnRestart.classList.add('hidden');
-        renderStudentAnalytics(analytics);
-      } else {
-        stuView.classList.add('hidden');
-        instView.classList.remove('hidden');
-        btnRestart.classList.remove('hidden');
-        renderInstructorAnalytics(analytics);
-      }
-    }
-
-    function renderInstructorAnalytics(analytics) {
-      document.getElementById('kpiClassAvgPct').textContent = `${analytics.classAvgPct}%`;
-      document.getElementById('kpiTotalStudents').textContent = analytics.totalStudents;
-      document.getElementById('kpiTotalAnswers').textContent = `${analytics.totalAnswersAll} respostas registradas na rede`;
-
-      const goalBadge = document.getElementById('classGoalBadge');
-      if (analytics.totalAnswersAll === 0) {
-        goalBadge.className = 'px-4 py-2 border-2 border-[#004796] bg-[#E6F0FA] text-[#004796] font-mono-tech text-xs font-extrabold uppercase';
-        goalBadge.textContent = 'MODO DEMONSTRAÇÃO • AGUARDANDO DADOS';
-      } else if (analytics.classAvgPct >= 70) {
-        goalBadge.className = 'px-4 py-2 border-2 border-emerald-600 bg-emerald-50 text-emerald-900 font-mono-tech text-xs font-extrabold uppercase';
-        goalBadge.textContent = `[OK] META ATINGIDA (${analytics.classAvgPct}% >= 70%)`;
-      } else {
-        goalBadge.className = 'px-4 py-2 border-2 border-[#FF6B00] bg-orange-50 text-[#FF6B00] font-mono-tech text-xs font-extrabold uppercase';
-        goalBadge.textContent = `[ATENÇÃO] REFORÇO RECOMENDADO (${analytics.classAvgPct}% < 70%)`;
-      }
-
-      document.getElementById('kpiWeakestTopic').textContent = analytics.weakestQ.competency;
-      document.getElementById('kpiWeakestPct').textContent = `Índice de acerto: ${analytics.weakestQ.pct}% (${analytics.weakestQ.correct}/${analytics.weakestQ.answered})`;
-
-      // Gráfico Técnico de Barras Verticais SVG (0% a 100% com linha de corte 70%)
-      const chartH = 180;
-      const baseY = 210;
-      const goalY = baseY - Math.round((70 / 100) * chartH);
-
-      const barsSvg = analytics.questionStats.map((qs, i) => {
-        const x = 78 + i * 130;
-        const barW = 72;
-        const barH = Math.max(4, Math.round((qs.pct / 100) * chartH));
-        const y = baseY - barH;
-        const barColor = qs.answered === 0 ? '#0072CE' : (qs.pct >= 70 ? '#10B981' : '#FF6B00');
-
-        return `
-          <g>
-            <!-- Fundo da Coluna -->
-            <rect x="${x}" y="${baseY - chartH}" width="${barW}" height="${chartH}" fill="#0F2342" stroke="#1E3A5F" stroke-width="1"/>
-            <!-- Barra de Porcentagem -->
-            <rect x="${x}" y="${y}" width="${barW}" height="${barH}" fill="${barColor}"/>
-            <!-- Valor % no topo -->
-            <text x="${x + barW / 2}" y="${y - 8}" fill="#FFFFFF" font-family="JetBrains Mono, monospace" font-size="13" font-weight="900" text-anchor="middle">${qs.pct}%</text>
-            <!-- Fração acertos/respostas -->
-            <text x="${x + barW / 2}" y="${baseY + 18}" fill="#93C5FD" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="800" text-anchor="middle">${qs.shortLabel}</text>
-            <text x="${x + barW / 2}" y="${baseY + 33}" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="700" text-anchor="middle">(${qs.correct}/${qs.answered} acertos)</text>
-          </g>
-        `;
-      }).join('');
-
-      document.getElementById('instructorBarChartSvg').innerHTML = `
-        <svg viewBox="0 0 620 255" class="w-full h-auto">
-          <!-- Grade Horizontal 0%, 25%, 50%, 75%, 100% -->
-          ${[0, 25, 50, 75, 100].map(val => {
-            const gy = baseY - Math.round((val / 100) * chartH);
-            return `
-              <line x1="48" y1="${gy}" x2="596" y2="${gy}" stroke="#1E3A5F" stroke-width="1"/>
-              <text x="40" y="${gy + 4}" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="700" text-anchor="end">${val}%</text>
-            `;
-          }).join('')}
-
-          <!-- Barras das Competências -->
-          ${barsSvg}
-
-          <!-- Linha de Meta Institucional 70% -->
-          <line x1="48" y1="${goalY}" x2="596" y2="${goalY}" stroke="#FF6B00" stroke-width="2" stroke-dasharray="6 4"/>
-          <rect x="498" y="${goalY - 14}" width="96" height="14" fill="#FF6B00"/>
-          <text x="546" y="${goalY - 4}" fill="#FFFFFF" font-family="JetBrains Mono, monospace" font-size="8.5" font-weight="800" text-anchor="middle">META 70%</text>
-        </svg>
-      `;
-
-      // Lista de Alunos com Maior Índice de Erros (Prioridade de Reforço)
-      const listEl = document.getElementById('reinforcementStudentsList');
-      if (analytics.studentsByMostErrors.length === 0) {
-        listEl.innerHTML = `
-          <div class="p-4 bg-[#F1F5F9] border border-[#CBD5E1] text-xs text-slate-600">
-            Nenhum terminal remoto conectado nesta sessão. Assim que os alunos responderem pelo celular/tablet, quem tiver mais erros aparecerá aqui no topo para reforço imediato.
-          </div>
-        `;
-        return;
-      }
-
-      listEl.innerHTML = analytics.studentsByMostErrors.map((stu) => {
-        const needsHelp = stu.errorCount > 0;
-        return `
-          <div class="p-3 border-2 ${needsHelp ? 'bg-orange-50/70 border-[#FF6B00]' : 'bg-emerald-50/60 border-emerald-600'}">
-            <div class="flex items-center justify-between gap-2 mb-1.5">
-              <div class="flex items-center gap-2">
-                <span class="px-2 py-0.5 font-mono-tech text-[11px] font-extrabold text-white ${needsHelp ? 'bg-[#FF6B00]' : 'bg-emerald-700'}">
-                  ${stu.errorCount} ${stu.errorCount === 1 ? 'ERRO' : 'ERROS'}
-                </span>
-                <strong class="text-sm font-black text-[#002F6C]">${escapeHtml(stu.name)}</strong>
-              </div>
-              <span class="font-mono-tech text-xs font-extrabold ${needsHelp ? 'text-[#FF6B00]' : 'text-emerald-800'}">
-                Aproveitamento: ${stu.accuracyPct}%
-              </span>
-            </div>
-
-            ${needsHelp ? `
-              <div class="text-[11px] text-slate-700 mb-2">
-                <strong>Tópicos a reforçar:</strong>
-                <div class="flex flex-wrap gap-1.5 mt-1">
-                  ${stu.missedQuestions.map(mq => `
-                    <button onclick="instructorReviewSpecificQuestion(${mq.qIdx})" class="px-2 py-1 bg-white hover:bg-[#004796] text-[#002F6C] hover:text-white border border-[#004796] font-mono-tech text-[10px] font-bold transition" title="Abrir simulação para revisar com a turma">
-                      Revisar ${mq.shortLabel}
-                    </button>
-                  `).join('')}
-                </div>
-              </div>
-            ` : `
-              <p class="text-[11px] font-semibold text-emerald-900">
-                [OK] Nenhuma não conformidade registrada. Domínio pleno dos 4 critérios.
-              </p>
-            `}
-          </div>
-        `;
-      }).join('');
-    }
-
-    function renderStudentAnalytics(analytics) {
-      document.getElementById('stuSummaryName').textContent = state.studentName || 'Participante';
-
-      const myParticipant = state.participants[state.studentId];
-      const mergedAnswers = {
-        ...state.studentAnswers,
-        ...(myParticipant && myParticipant.answers ? myParticipant.answers : {})
-      };
-
-      const correctCount = countStudentCorrectAnswers(mergedAnswers);
-      const myPct = Math.round((correctCount / QUESTIONS.length) * 100);
-
-      document.getElementById('stuCompareClassAvg').textContent = `${analytics.classAvgPct}%`;
-
-      const compBadge = document.getElementById('stuCompetencyBadge');
-      if (myPct >= 75) {
-        compBadge.className = 'px-4 py-1.5 border-2 border-emerald-600 bg-emerald-50 text-emerald-900 font-mono-tech text-xs font-extrabold uppercase';
-        compBadge.textContent = 'COMPETÊNCIA PLENA ALCANÇADA';
-      } else if (myPct >= 50) {
-        compBadge.className = 'px-4 py-1.5 border-2 border-[#004796] bg-[#E6F0FA] text-[#004796] font-mono-tech text-xs font-extrabold uppercase';
-        compBadge.textContent = 'COMPETÊNCIA EM DESENVOLVIMENTO';
-      } else {
-        compBadge.className = 'px-4 py-1.5 border-2 border-[#FF6B00] bg-orange-50 text-[#FF6B00] font-mono-tech text-xs font-extrabold uppercase';
-        compBadge.textContent = 'REFORÇO TÉCNICO RECOMENDADO';
-      }
-
-      // Gráfico Circular SVG (Anel Técnico Preciso)
-      const radius = 58;
-      const circumference = 2 * Math.PI * radius;
-      const offset = circumference - (myPct / 100) * circumference;
-      const ringColor = myPct >= 75 ? '#10B981' : (myPct >= 50 ? '#0072CE' : '#FF6B00');
-
-      document.getElementById('studentDonutChartSvg').innerHTML = `
-        <svg viewBox="0 0 150 150" class="w-40 h-40">
-          <circle cx="75" cy="75" r="${radius}" fill="none" stroke="#1E3A5F" stroke-width="14"/>
-          <circle cx="75" cy="75" r="${radius}" fill="none" stroke="${ringColor}" stroke-width="14"
-            stroke-dasharray="${circumference}" stroke-dashoffset="${offset}"
-            transform="rotate(-90 75 75)"/>
-          <text x="75" y="74" fill="#FFFFFF" font-family="JetBrains Mono, monospace" font-size="26" font-weight="900" text-anchor="middle">${myPct}%</text>
-          <text x="75" y="94" fill="#93C5FD" font-family="JetBrains Mono, monospace" font-size="10" font-weight="700" text-anchor="middle">${correctCount} DE ${QUESTIONS.length} ACERTOS</text>
-        </svg>
-      `;
-
-      // Breakdown por competência no dispositivo do aluno
-      const breakdownEl = document.getElementById('studentCompetencyBreakdown');
-      breakdownEl.innerHTML = QUESTIONS.map((q, idx) => {
-        const chosen = mergedAnswers[idx];
-        const isCorrect = typeof chosen === 'number' && chosen === q.correctIndex;
-        return `
-          <div class="p-3 border-2 flex items-center justify-between gap-3 ${isCorrect ? 'bg-emerald-50/70 border-emerald-600' : 'bg-orange-50/70 border-[#FF6B00]'}">
-            <div>
-              <p class="text-xs font-extrabold text-[#002F6C]">${q.competency}</p>
-              <p class="text-[11px] text-slate-600 mt-0.5">Resposta esperada: <strong>${q.options[q.correctIndex]}</strong></p>
-            </div>
-            <span class="px-2.5 py-1 font-mono-tech text-[11px] font-extrabold shrink-0 text-white ${isCorrect ? 'bg-emerald-700' : 'bg-[#FF6B00]'}">
-              ${isCorrect ? '[DOMINADO]' : '[REVISAR]'}
-            </span>
-          </div>
-        `;
-      }).join('');
-    }
-
-    function escapeHtml(str) {
-      return String(str).replace(/[&<>"']/g, m => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-      }[m]));
-    }
-
-    // ---------------------------------------------------------
-    // 7. CONFIGURAÇÃO PWA (ÍCONE OFICIAL SENAi RETANGULAR & SW)
-    // ---------------------------------------------------------
-    let deferredInstallPrompt = null;
-
-    function generateSenaiPwaIcon(size) {
-      const canvas = document.createElement('canvas');
-      canvas.width = size;
-      canvas.height = size;
-      const ctx = canvas.getContext('2d');
-
-      ctx.fillStyle = '#003B8E';
-      ctx.fillRect(0, 0, size, size);
-
-      const barH = Math.round(size * 0.12);
-      ctx.fillStyle = '#F35B1A';
-      ctx.fillRect(0, size - barH, size, barH);
-
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
-      ctx.lineWidth = Math.max(2, Math.round(size * 0.015));
-      const inset = Math.round(size * 0.06);
-      ctx.strokeRect(inset, inset, size - inset * 2, size - barH - inset * 1.5);
-
-      const scale = size / 240;
-      ctx.save();
-      ctx.translate(size * 0.08, size * 0.31);
-      ctx.scale(scale, scale);
-
-      ctx.fillStyle = '#FFFFFF';
-      const pathS = new Path2D("M44.5 11.5 C38 9.2, 29.5 8.5, 22.5 9.8 C13.5 11.5, 8.8 16.5, 7.6 23.2 C6.2 31.2, 11.4 35.8, 21.8 38.4 C27.8 39.9, 29.8 41.3, 29.3 44.1 C28.8 47.0, 25.2 48.2, 19.6 48.0 C14.5 47.8, 9.6 46.6, 5.4 44.8 L3.2 54.6 C8.4 56.8, 15.2 58.0, 22.0 58.0 C33.5 58.0, 41.2 52.6, 42.8 43.8 C44.2 35.8, 39.2 31.2, 28.4 28.5 C22.5 27.0, 20.6 25.6, 21.1 22.8 C21.6 20.1, 24.8 18.8, 30.2 19.0 C34.8 19.2, 38.8 20.2, 42.2 21.6 Z");
-      const pathE = new Path2D("M53.5 10.0 L86.5 10.0 L84.6 20.2 L65.4 20.2 L63.8 28.8 L80.8 28.8 L79.0 38.6 L62.0 38.6 L60.3 47.6 L80.2 47.6 L78.3 57.6 L44.8 57.6 Z");
-      const pathN = new Path2D("M92.8 10.0 L106.2 10.0 L118.4 38.5 L123.6 10.0 L136.4 10.0 L127.6 57.6 L114.6 57.6 L102.2 28.6 L96.9 57.6 L84.0 57.6 Z");
-      const pathA = new Path2D("M156.2 10.0 L171.8 10.0 L180.6 57.6 L166.8 57.6 L165.2 47.6 L149.4 47.6 L144.4 57.6 L131.0 57.6 Z M163.5 37.8 L161.2 21.6 L153.6 37.8 Z");
-      const pathIBase = new Path2D("M187.1 33.6 L201.8 28.2 L196.4 57.6 L182.6 57.6 Z");
-
-      ctx.fill(pathS);
-      ctx.fill(pathE);
-      ctx.fill(pathN);
-      ctx.fill(pathA);
-      ctx.fill(pathIBase);
-
-      ctx.fillStyle = '#F35B1A';
-      const pathIDot = new Path2D("M191.2 10.0 L205.2 10.0 L202.9 22.4 L188.2 27.8 Z");
-      ctx.fill(pathIDot);
-
-      ctx.restore();
-      return canvas.toDataURL('image/png');
-    }
-
-    function setupPwaEnvironment() {
-      try {
-        const icon192 = generateSenaiPwaIcon(192);
-        const icon512 = generateSenaiPwaIcon(512);
-        const appleIcon = document.getElementById('pwaAppleIcon');
-        if (appleIcon) appleIcon.href = icon192;
-
-        const manifestObj = {
-          name: "SENAI | Laboratório Técnico: Cabeamento Estruturado",
-          short_name: "SENAI Redes",
-          description: "Sistema técnico de avaliação formativa em Infraestrutura de Redes e Cabeamento Estruturado (ABNT NBR 14565).",
-          start_url: window.location.href.split('#')[0],
-          display: "standalone",
-          orientation: "any",
-          background_color: "#F1F5F9",
-          theme_color: "#002F6C",
-          icons: [
-            { src: icon192, sizes: "192x192", type: "image/png", purpose: "any maskable" },
-            { src: icon512, sizes: "512x512", type: "image/png", purpose: "any maskable" }
-          ]
-        };
-
-        const manifestBlob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
-        const manifestUrl = URL.createObjectURL(manifestBlob);
-        const manifestLink = document.getElementById('pwaManifestLink');
-        if (manifestLink) manifestLink.href = manifestUrl;
-
-        if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost')) {
-          const swCode = `
-            const CACHE_NAME = 'senai-redes-pwa-v3';
-            self.addEventListener('install', (event) => {
-              self.skipWaiting();
-            });
-            self.addEventListener('activate', (event) => {
-              event.waitUntil(self.clients.claim());
-            });
-            self.addEventListener('fetch', (event) => {
-              if (event.request.method !== 'GET') return;
-              event.respondWith(
-                fetch(event.request)
-                  .then((response) => {
-                    const clone = response.clone();
-                    caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-                    return response;
-                  })
-                  .catch(() => caches.match(event.request))
-              );
-            });
-          `;
-          const swBlob = new Blob([swCode], { type: 'application/javascript' });
-          const swUrl = URL.createObjectURL(swBlob);
-          navigator.serviceWorker.register(swUrl).catch(() => {});
-        }
-      } catch (err) {
-        console.warn('PWA setup fallback:', err);
-      }
-    }
-
-    window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
-      deferredInstallPrompt = e;
-      const btn = document.getElementById('btnInstallPwa');
-      if (btn) btn.classList.remove('hidden');
-    });
-
-    window.triggerPwaInstall = async function() {
-      if (!deferredInstallPrompt) return;
-      deferredInstallPrompt.prompt();
-      const { outcome } = await deferredInstallPrompt.userChoice;
-      if (outcome === 'accepted') {
-        showToast('Aplicação SENAI instalada no dispositivo.', 'success');
-      }
-      deferredInstallPrompt = null;
-      document.getElementById('btnInstallPwa').classList.add('hidden');
-    };
-
-    function updateNetworkIndicator() {
-      const dot = document.getElementById('networkStatusDot');
-      const label = document.getElementById('networkStatusLabel');
-      if (!dot || !label) return;
-      if (navigator.onLine) {
-        dot.className = 'w-2 h-2 bg-emerald-400';
-        label.textContent = 'LINK ATIVO';
-      } else {
-        dot.className = 'w-2 h-2 bg-[#FF6B00]';
-        label.textContent = 'MODO LOCAL';
-      }
-    }
-
-    window.addEventListener('online', updateNetworkIndicator);
-    window.addEventListener('offline', updateNetworkIndicator);
-
-    // ---------------------------------------------------------
-    // 8. AUTO-PREENCHIMENTO DE PIN VIA URL (?pin=XXXX)
-    // ---------------------------------------------------------
-    // 8. AUTO-PREENCHIMENTO DE PIN VIA URL (?pin=XXXX) & RESTORE
-    // ---------------------------------------------------------
-    window.addEventListener('DOMContentLoaded', async () => {
-      setupPwaEnvironment();
-      updateNetworkIndicator();
-      await initFirebase();
-
+// ... existing code ... -->
       const params = new URLSearchParams(window.location.search);
       const urlPin = (params.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+
+      // Restaura sessão (Instrutor ou Cliente) se o celular descartou a aba ao sair e voltar da tela
+      try {
+        const saved = readPersistedSession();
+        if (saved) {
+          const isRecent = saved && (Date.now() - saved.savedAt < 7200000);
+          if (isRecent && saved.role === 'instructor' && saved.pin) {
+            await startInstructorSession(!!saved.offlineMode, saved);
+            showToast(`Sessão ${saved.pin} do instrutor restaurada automaticamente.`, 'info');
+            return;
+          }
+          if (isRecent && saved.role === 'student' && saved.pin && saved.studentName && (!urlPin || urlPin === saved.pin)) {
+            state.role = 'student';
+            state.demoClientMode = false;
+            state.pin = saved.pin;
+            state.studentId = saved.studentId || `stu_${saved.pin}_${Math.random().toString(36).substring(2, 6)}`;
+            state.studentName = saved.studentName;
+            state.studentScore = saved.studentScore || 0;
+            state.studentAnswers = saved.studentAnswers || {};
+            state.currentQuestion = saved.currentQuestion || 0;
+            state.revealed = !!saved.revealed;
+            state.finished = !!saved.finished;
+            state.participants = saved.participants || {};
+            state.localSelectedOption = typeof state.studentAnswers[state.currentQuestion] === 'number'
+              ? state.studentAnswers[state.currentQuestion]
+              : null;
+
+            document.getElementById('headerControls').classList.remove('hidden');
+            document.getElementById('pinBadge').classList.remove('hidden');
+            document.getElementById('headerPinValue').textContent = state.pin;
+            document.getElementById('connectionText').textContent = 'RECONECTADO';
+            document.getElementById('stuDisplayName').textContent = state.studentName;
+            document.getElementById('stuAvatar').textContent = state.studentName.substring(0, 2).toUpperCase();
+
+            await requestScreenWakeLock();
+            await ensureClientTransportAlive();
+            startHeartbeatLoop();
+
+            if (state.finished) {
+              renderSummaryScreen();
+            } else {
+              switchView('viewStudent');
+              renderStudentScreen();
+            }
+            showToast(`Terminal de ${state.studentName} reconectado à sala ${state.pin}.`, 'success');
+            return;
+          }
+        }
+      } catch (_) {}
+
       if (urlPin) {
         document.getElementById('inputStudentPin').value = urlPin;
         document.getElementById('inputStudentName').focus();
         showToast(`PIN ${urlPin} detectado. Informe sua identificação para conectar.`, 'info');
-        return;
       }
-
-      // Restaura sala do Host caso o celular/notebook tenha recarregado a página há menos de 2h
-      try {
-        const rawSaved = sessionStorage.getItem(STORAGE_KEY);
-        if (rawSaved) {
-          const saved = JSON.parse(rawSaved);
-          if (saved && saved.role === 'instructor' && saved.pin && (Date.now() - saved.savedAt < 7200000)) {
-            await startInstructorSession(!!saved.offlineMode, saved);
-            showToast(`Sessão ${saved.pin} restaurada automaticamente.`, 'info');
-          }
-        }
-      } catch (_) {}
     });
   </script>
 </body>
